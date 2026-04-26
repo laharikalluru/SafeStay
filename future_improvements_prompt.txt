@@ -1,0 +1,768 @@
+# SafeStay — Women's Hostel Management System
+## Complete Improvement & Bug Fix Prompt
+
+### PROJECT CONTEXT
+I have an existing full-stack web app called "SafeStay" built with:
+- Next.js 14+ (App Router), TypeScript
+- Supabase (PostgreSQL + Auth + Realtime + RLS)
+- Shadcn/UI + Tailwind CSS + Lucide Icons
+- lib/supabase-auth.ts → auth + role verification
+- lib/supabase-data.ts → all DB queries (client-side)
+
+Three roles: student → /dashboard | warden → /warden | admin → /admin
+
+Existing tables:
+profiles, complaints, outpasses, announcements, health_reports,
+visitors, feedback, emergency_alerts, notifications, blocks,
+rooms, room_assignments, audit_logs, sla_config
+
+DO NOT rebuild from scratch.
+DO NOT remove or break any existing feature or page.
+Fix the issues below and add the listed improvements only.
+
+═══════════════════════════════════════════════════
+SECTION 1 — CRITICAL BUG FIXES (DO THESE FIRST)
+═══════════════════════════════════════════════════
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+BUG 1: No Route Guard on /admin Layout
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: app/(admin)/layout.tsx
+
+Problem: Layout renders with no role check.
+A warden can visit /admin manually and see the UI.
+
+Fix:
+- Fetch session inside the layout (server-side)
+- If no session → redirect to /
+- If role !== 'admin' → redirect to / with error param
+- Only render sidebar + children if role === 'admin'
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+BUG 2: blocks, rooms, room_assignments, 
+        sla_config — Too Permissive RLS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Problem: Any authenticated user (even students) can
+INSERT/UPDATE/DELETE these tables via Supabase client.
+
+Fix — replace existing policies with:
+
+-- BLOCKS
+DROP POLICY IF EXISTS ON blocks; -- drop all existing
+CREATE POLICY "Admin full access on blocks" ON blocks
+  FOR ALL USING (
+    (auth.jwt() -> 'user_metadata' ->> 'role') = 'admin'
+  );
+CREATE POLICY "Authenticated users read blocks" ON blocks
+  FOR SELECT USING (auth.role() = 'authenticated');
+
+-- ROOMS (same pattern)
+CREATE POLICY "Admin full access on rooms" ON rooms
+  FOR ALL USING (
+    (auth.jwt() -> 'user_metadata' ->> 'role') = 'admin'
+  );
+CREATE POLICY "Authenticated users read rooms" ON rooms
+  FOR SELECT USING (auth.role() = 'authenticated');
+
+-- ROOM_ASSIGNMENTS (same pattern)
+CREATE POLICY "Admin full access on room_assignments" ON room_assignments
+  FOR ALL USING (
+    (auth.jwt() -> 'user_metadata' ->> 'role') = 'admin'
+  );
+CREATE POLICY "Authenticated users read room_assignments" ON room_assignments
+  FOR SELECT USING (auth.role() = 'authenticated');
+
+-- SLA_CONFIG
+CREATE POLICY "Admin manages SLA config" ON sla_config
+  FOR ALL USING (
+    (auth.jwt() -> 'user_metadata' ->> 'role') = 'admin'
+  );
+CREATE POLICY "Authenticated users read SLA config" ON sla_config
+  FOR SELECT USING (auth.role() = 'authenticated');
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+BUG 3: Overlapping & Conflicting 
+        profiles RLS Policies
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Problem: profiles.sql, admin_schema.sql, and
+profiles_rls_fix_no_recursion.sql all created 
+separate SELECT/UPDATE policies on profiles.
+Some use EXISTS(SELECT FROM profiles ...) which
+causes infinite recursion.
+
+Fix: Drop ALL existing policies on profiles.
+Recreate exactly these clean JWT-based policies only:
+
+DROP POLICY IF EXISTS ... ON profiles; -- drop ALL
+
+-- Own row (student/warden/admin reads own profile)
+CREATE POLICY "Users read own profile" ON profiles
+  FOR SELECT USING (auth.uid() = id);
+
+CREATE POLICY "Users update own profile" ON profiles
+  FOR UPDATE USING (auth.uid() = id);
+
+CREATE POLICY "Users insert own profile" ON profiles
+  FOR INSERT WITH CHECK (auth.uid() = id);
+
+-- Wardens read all profiles (for their block queries)
+CREATE POLICY "Wardens read all profiles" ON profiles
+  FOR SELECT USING (
+    (auth.jwt() -> 'user_metadata' ->> 'role') = 'warden'
+  );
+
+-- Admin full read + update on all profiles
+CREATE POLICY "Admin reads all profiles" ON profiles
+  FOR SELECT USING (
+    (auth.jwt() -> 'user_metadata' ->> 'role') = 'admin'
+  );
+
+CREATE POLICY "Admin updates all profiles" ON profiles
+  FOR UPDATE USING (
+    (auth.jwt() -> 'user_metadata' ->> 'role') = 'admin'
+  );
+
+RULE: NEVER use EXISTS (SELECT 1 FROM public.profiles ...)
+in any policy — it causes recursion. Always use JWT check only:
+(auth.jwt() -> 'user_metadata' ->> 'role') = 'role_name'
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+BUG 4: Admin Cannot Read 
+        complaints or outpasses
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Problem: No RLS policy exists for admin on these tables.
+Admin queries return empty or permission error.
+
+Fix — add read-only policies:
+
+CREATE POLICY "Admin reads all complaints" ON complaints
+  FOR SELECT USING (
+    (auth.jwt() -> 'user_metadata' ->> 'role') = 'admin'
+  );
+
+CREATE POLICY "Admin reads all outpasses" ON outpasses
+  FOR SELECT USING (
+    (auth.jwt() -> 'user_metadata' ->> 'role') = 'admin'
+  );
+
+Admin does NOT approve/reject — that stays with wardens.
+
+═══════════════════════════════════════════════════
+SECTION 2 — DATA MODEL ADDITIONS
+═══════════════════════════════════════════════════
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ADD: block_id + room scoping columns
+     to profiles and feature tables
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- Profiles: add scoping + status columns
+ALTER TABLE profiles
+  ADD COLUMN IF NOT EXISTS block_id uuid REFERENCES blocks(id),
+  ADD COLUMN IF NOT EXISTS room_id uuid REFERENCES rooms(id),
+  ADD COLUMN IF NOT EXISTS bed_number int,
+  ADD COLUMN IF NOT EXISTS status text DEFAULT 'active'
+    CHECK (status IN ('active', 'pending_approval', 'inactive'));
+
+Rules:
+- New student registration → status = 'active', block_id = null
+- New warden registration → status = 'pending_approval', block_id = null
+- Admin assigns block_id to wardens + students
+- Admin assigns room_id + bed_number to students
+
+-- Feature tables: add block_id for data scoping
+ALTER TABLE complaints
+  ADD COLUMN IF NOT EXISTS block_id uuid REFERENCES blocks(id);
+ALTER TABLE outpasses
+  ADD COLUMN IF NOT EXISTS block_id uuid REFERENCES blocks(id);
+ALTER TABLE health_reports
+  ADD COLUMN IF NOT EXISTS block_id uuid REFERENCES blocks(id);
+ALTER TABLE feedback
+  ADD COLUMN IF NOT EXISTS block_id uuid REFERENCES blocks(id);
+ALTER TABLE emergency_alerts
+  ADD COLUMN IF NOT EXISTS block_id uuid REFERENCES blocks(id);
+ALTER TABLE visitors
+  ADD COLUMN IF NOT EXISTS block_id uuid REFERENCES blocks(id);
+ALTER TABLE announcements
+  ADD COLUMN IF NOT EXISTS block_id uuid REFERENCES blocks(id);
+-- block_id = null on announcements means hostel-wide
+
+═══════════════════════════════════════════════════
+SECTION 3 — STUDENT DASHBOARD IMPROVEMENTS
+═══════════════════════════════════════════════════
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+STUDENT IMPROVEMENT 1: 
+Auto-attach block_id on all inserts
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: lib/supabase-data.ts
+
+Before every student INSERT, fetch their profile block_id
+and attach it automatically. Pattern to follow:
+
+const { data: profile } = await supabase
+  .from('profiles')
+  .select('block_id, room_id, bed_number')
+  .eq('id', userId)
+  .single()
+
+await supabase.from('complaints').insert({
+  ...complaintData,
+  student_id: userId,
+  block_id: profile.block_id  // always auto-attach
+})
+
+Apply this to: complaints, outpasses, health_reports,
+feedback, emergency_alerts (SOS)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+STUDENT IMPROVEMENT 2: 
+"My Room" Card on Dashboard
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: app/(student)/dashboard/page.tsx
+
+Add a "My Room" card to the student dashboard stats grid.
+
+Query:
+const { data: assignment } = await supabase
+  .from('room_assignments')
+  .select(`
+    bed_number,
+    rooms (
+      room_number,
+      floor,
+      blocks ( name )
+    )
+  `)
+  .eq('student_id', userId)
+  .is('vacated_at', null)
+  .single()
+
+Card shows:
+- Block name (e.g., "Block A")
+- Room number (e.g., "Room 101")
+- Floor (e.g., "Floor 2")
+- Bed number (e.g., "Bed 3")
+- Roommates: query room_assignments WHERE room_id = same 
+  AND student_id != currentUser AND vacated_at IS NULL
+  → join profiles to get their names → list them
+
+If room_id is null (not yet assigned):
+→ Show yellow AlertBanner at TOP of dashboard 
+  (above all cards, full width):
+  "⚠️ Your room has not been assigned yet. 
+   Please contact your warden."
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+STUDENT IMPROVEMENT 3: 
+Announcement Block Filtering
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: lib/supabase-data.ts → getAnnouncements()
+
+Only return announcements where:
+- block_id = student's own block_id (block-specific)
+- OR block_id IS NULL (hostel-wide from admin)
+
+const { data } = await supabase
+  .from('announcements')
+  .select('*')
+  .or(`block_id.eq.${studentBlockId},block_id.is.null`)
+  .order('created_at', { ascending: false })
+
+On announcement cards, show priority badge:
+- 'normal' → gray Badge
+- 'important' → yellow Badge
+- 'urgent' → red Badge (with pulse animation)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+STUDENT IMPROVEMENT 4: 
+Outpass QR Code Card
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Package to install: react-qr-code
+
+File: components/outpass/OutpassQR.tsx
+
+Show this component below each approved outpass in 
+app/(student)/dashboard/outpass/page.tsx
+
+QR encodes this JSON string:
+{
+  "outpass_id": "uuid",
+  "student_name": "string",
+  "destination": "string",
+  "from_date": "ISO string",
+  "to_date": "ISO string",
+  "approved_by": "warden name",
+  "generated_at": "ISO timestamp"
+}
+
+Card layout:
+┌─────────────────────────────────┐
+│  🏠 SafeStay      OUTPASS PASS  │
+│  ───────────────────────────── │
+│  Name       : Priya Sharma      │
+│  Destination: Vijayawada        │
+│  From       : 27 Apr 2026       │
+│  To         : 28 Apr 2026       │
+│  ─────────────────────────────  │
+│          [QR CODE IMAGE]        │
+│  ─────────────────────────────  │
+│  ID: abc-123-def                │
+│  ✅ APPROVED                    │
+│  [📥 Download Pass]             │
+└─────────────────────────────────┘
+
+Download button: uses browser print dialog 
+(window.print()) with a print-specific CSS class
+that hides everything except this card.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+STUDENT IMPROVEMENT 5: 
+Real-Time Notification Bell
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: components/notifications/NotificationBell.tsx
+(shared component used by both student and warden)
+
+Add to student navbar: app/(student)/layout.tsx
+
+Bell icon (Lucide Bell) with unread count badge.
+Badge is a red circle with white number — hidden if count = 0.
+
+Clicking opens a Popover/Dropdown:
+┌─────────────────────────────────┐
+│ Notifications    [Mark all read]│
+│ ─────────────────────────────── │
+│ 🔔 [title]            2m ago   │
+│    [message preview]            │
+│ ─────────────────────────────── │
+│ ✅ [title]            1h ago   │  ← read, lighter style
+└─────────────────────────────────┘
+
+- Max 10 notifications shown, order by created_at desc
+- Unread: bold title, blue left border (border-l-4 border-blue-500)
+- Read: normal weight, no border
+- "Mark all as read" → UPDATE notifications SET read=true 
+  WHERE user_id = currentUser
+
+Clicking a notification:
+→ Mark as read
+→ Navigate to notification.link
+
+Supabase Realtime subscription:
+supabase.channel('notifications:' + userId)
+  .on('postgres_changes', {
+    event: 'INSERT',
+    schema: 'public', 
+    table: 'notifications',
+    filter: `user_id=eq.${userId}`
+  }, (payload) => {
+    setNotifications(prev => [payload.new, ...prev].slice(0,10))
+    setUnreadCount(prev => prev + 1)
+  })
+  .subscribe()
+
+Student notification types + messages:
+- outpass_approved → "✅ Your outpass to [destination] was approved"
+  link: /dashboard/outpass
+- outpass_rejected → "❌ Your outpass request was rejected"
+  link: /dashboard/outpass
+- complaint_update → "🔧 Your complaint status: [new status]"
+  link: /dashboard/complaints
+- health_update → "🏥 Health report [acknowledged/resolved]"
+  link: /dashboard/health
+- announcement → "📢 New announcement: [title]"
+  link: /dashboard/announcements
+- emergency_broadcast → "🚨 Emergency Alert: [message]"
+  link: /dashboard/announcements
+
+═══════════════════════════════════════════════════
+SECTION 4 — WARDEN DASHBOARD IMPROVEMENTS
+═══════════════════════════════════════════════════
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WARDEN IMPROVEMENT 1: 
+Block-Scoped Data Queries (CRITICAL)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: lib/supabase-data.ts
+
+Every warden query must filter by warden's block_id.
+Get warden's block_id from their profile at layout level.
+
+Apply .eq('block_id', wardenBlockId) to:
+- getComplaints()
+- getOutpasses()
+- getHealthReports()
+- getVisitors()
+- getFeedback()
+- getEmergencyAlerts()
+- getStudentProfiles() → students where block_id matches
+
+Warden dashboard stat cards must show block-scoped counts:
+- "Total Students" → profiles WHERE block_id = warden's block
+- "Pending Complaints" → complaints WHERE block_id matches
+- "Pending Outpasses" → outpasses WHERE block_id matches
+- "Active SOS Alerts" → emergency_alerts WHERE block_id matches
+- NEW CARD: "Overdue Complaints" → complaints past SLA deadline
+- NEW CARD: "Rooms at Full Capacity" → rooms WHERE 
+  current_occupancy >= capacity AND block_id = warden's block
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WARDEN IMPROVEMENT 2: 
+Pending Approval Blocking Screen
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: app/(warden)/layout.tsx
+
+After fetching warden's profile:
+IF status = 'pending_approval':
+  Do NOT render sidebar or children.
+  Render full-page centered card instead:
+
+  ┌──────────────────────────────────────┐
+  │                                      │
+  │    ⏳ Account Pending Approval       │
+  │                                      │
+  │  Your warden account is under review │
+  │  by the system administrator.        │
+  │                                      │
+  │  You will receive a notification     │
+  │  once your account is approved and   │
+  │  a block has been assigned to you.   │
+  │                                      │
+  │  Contact: admin@safestay.com         │
+  │                                      │
+  │         [Sign Out Button]            │
+  └──────────────────────────────────────┘
+
+IF status = 'inactive':
+  Show: "Your account has been deactivated.
+         Please contact the administrator." + [Sign Out]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WARDEN IMPROVEMENT 3: 
+Room Grid View
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: app/(warden)/warden/rooms/page.tsx
+
+Add "Rooms" link to warden sidebar nav.
+
+Page layout:
+- Fetch all rooms WHERE block_id = warden's block_id
+- Group rooms by floor number
+- Render each floor as a labeled section
+
+Room card grid (4–6 columns, responsive):
+  ┌──────────────┐
+  │    101       │  ← room_number
+  │   2 / 4      │  ← current_occupancy / capacity
+  │  [████░░░░]  │  ← fill bar
+  └──────────────┘
+
+Color coding (Tailwind border + background):
+- green  → current_occupancy < capacity (beds available)
+- yellow → 0 < current_occupancy < capacity (partially full)
+- red    → current_occupancy >= capacity (fully occupied)
+- gray   → no data / capacity = 0
+
+Click room → opens Shadcn Sheet from right side:
+Content:
+- Room number, Floor, Block name, Capacity
+- Table of current occupants:
+  | Bed # | Student Name | Email | Since |
+  Query: room_assignments 
+    JOIN profiles ON profiles.id = room_assignments.student_id
+    WHERE room_id = selected AND vacated_at IS NULL
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WARDEN IMPROVEMENT 4: 
+Complaint SLA Status Column
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: lib/sla.ts (create new file)
+
+export const DEFAULT_SLA_HOURS: Record<string, number> = {
+  water: 4,
+  electricity: 4,
+  food: 2,
+  cleaning: 8,
+  maintenance: 24,
+  security: 1,
+  laundry: 12,
+  other: 48,
+}
+
+export function getSLAStatus(
+  category: string,
+  createdAt: string,
+  slaConfig?: Record<string, number>
+): {
+  status: 'on_track' | 'due_soon' | 'overdue'
+  hoursElapsed: number
+  hoursLimit: number
+} {
+  const limit = slaConfig?.[category] ?? DEFAULT_SLA_HOURS[category] ?? 48
+  const hoursElapsed = 
+    (Date.now() - new Date(createdAt).getTime()) / 1000 / 3600
+  if (hoursElapsed >= limit) 
+    return { status: 'overdue', hoursElapsed, hoursLimit: limit }
+  if (hoursElapsed >= limit * 0.75) 
+    return { status: 'due_soon', hoursElapsed, hoursLimit: limit }
+  return { status: 'on_track', hoursElapsed, hoursLimit: limit }
+}
+
+File: app/(warden)/warden/complaints/page.tsx
+
+Add "SLA Status" column to complaints table:
+- 🟢 Green Badge "On Track"
+- 🟡 Yellow Badge "Due Soon"
+- 🔴 Red Badge "Overdue"
+- Tooltip on hover: "4.2h elapsed / 4h limit"
+- Only show for complaints with status NOT IN 
+  ('resolved', 'rejected')
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WARDEN IMPROVEMENT 5: 
+Notification Bell (Warden)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Reuse: components/notifications/NotificationBell.tsx
+Add to: app/(warden)/layout.tsx
+
+Warden notification types + messages:
+- sos_alert → "🚨 SOS from [student name] — Room [room]"
+  link: /warden/alerts
+  STYLE: red background on notification item
+         bell icon turns RED when SOS unread
+- new_complaint → "📋 New [category] complaint from [student]"
+  link: /warden/complaints
+- new_health_report → "🏥 Health report from [student]"
+  link: /warden/health
+- emergency_broadcast → "⚠️ Admin Emergency Alert: [message]"
+  link: /warden/alerts
+
+SOS visual distinction in dropdown:
+- bg-red-50 dark:bg-red-950 on that notification item
+- Red left border (border-l-4 border-red-500)
+- Bell icon color: if any SOS unread → text-red-500
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WARDEN IMPROVEMENT 6: 
+Outpass Verify Tool
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+File: app/(warden)/warden/outpass/page.tsx
+
+Add a "Verify Outpass at Gate" card at TOP of page:
+
+┌─────────────────────────────────────────┐
+│  🔍 Verify Outpass at Gate              │
+│                                         │
+│  [Enter Outpass ID or scan QR]  [Check] │
+│                                         │
+│  ✅ VALID — Priya Sharma                │ ← green card
+│  Destination : Vijayawada               │
+│  Approved By : Sarah (Warden)           │
+│  Valid From  : 27 Apr → 28 Apr 2026     │
+│  Status      : approved                 │
+│                                         │
+│  ❌ INVALID — Outpass not found         │ ← red card
+│     or status is not 'approved'         │
+└─────────────────────────────────────────┘
+
+Logic:
+- Query getOutpassById(enteredId)
+- If found AND status = 'approved' → green VALID card
+- If not found OR status != 'approved' → red INVALID card
+
+═══════════════════════════════════════════════════
+SECTION 5 — NOTIFICATION TRIGGERS
+(wire into existing warden actions)
+═══════════════════════════════════════════════════
+
+File: lib/notifications.ts (create new file)
+
+import { SupabaseClient } from '@supabase/supabase-js'
+
+export async function createNotification(
+  supabase: SupabaseClient,
+  userId: string,
+  type: string,
+  title: string,
+  message: string,
+  link: string
+): Promise<void> {
+  await supabase.from('notifications').insert({
+    user_id: userId,
+    type,
+    title,
+    message,
+    link,
+    read: false,
+  })
+}
+
+export async function notifyBlockWardens(
+  supabase: SupabaseClient,
+  blockId: string,
+  type: string,
+  title: string,
+  message: string,
+  link: string
+): Promise<void> {
+  const { data: wardens } = await supabase
+    .from('profiles')
+    .select('id')
+    .eq('role', 'warden')
+    .eq('block_id', blockId)
+    .eq('status', 'active')
+
+  if (!wardens?.length) return
+
+  await supabase.from('notifications').insert(
+    wardens.map(w => ({
+      user_id: w.id,
+      type, title, message, link, read: false,
+    }))
+  )
+}
+
+export async function notifyAllUsers(
+  supabase: SupabaseClient,
+  type: string,
+  title: string,
+  message: string,
+  link: string
+): Promise<void> {
+  const { data: users } = await supabase
+    .from('profiles')
+    .select('id')
+    .eq('status', 'active')
+
+  if (!users?.length) return
+
+  await supabase.from('notifications').insert(
+    users.map(u => ({
+      user_id: u.id,
+      type, title, message, link, read: false,
+    }))
+  )
+}
+
+Modify these existing functions in lib/supabase-data.ts
+to call createNotification() after each DB action:
+
+1. updateOutpassStatus(id, 'approved', studentId)
+   → createNotification(studentId, 'outpass_approved',
+       'Outpass Approved ✅', 
+       'Your outpass to [destination] has been approved',
+       '/dashboard/outpass')
+
+2. updateOutpassStatus(id, 'rejected', studentId)
+   → createNotification(studentId, 'outpass_rejected', ...)
+
+3. updateComplaintStatus(id, newStatus, studentId)
+   → createNotification(studentId, 'complaint_update', ...)
+
+4. updateHealthReportStatus(id, status, studentId)
+   → createNotification(studentId, 'health_update', ...)
+
+5. createSOSAlert(studentId, blockId)
+   → notifyBlockWardens(blockId, 'sos_alert', 
+       '🚨 SOS Alert',
+       'SOS triggered by [studentName] in Room [room]',
+       '/warden/alerts')
+
+6. createEmergencyBroadcast() [admin/warden action]
+   → notifyAllUsers('emergency_broadcast',
+       '⚠️ Emergency Alert', message, '/dashboard/announcements')
+
+For notifications inserted by warden/admin on behalf of 
+students, use a Server Action or API Route with service role
+to bypass RLS (since actor ≠ recipient):
+
+File: app/api/notify/route.ts
+- POST endpoint
+- Body: { user_id, type, title, message, link }
+- Uses supabaseAdmin (createClient with service_role key)
+- Validates request is from authenticated user (check session)
+- Returns 200 on success
+
+═══════════════════════════════════════════════════
+SECTION 6 — COMPLETE SQL MIGRATION
+(provide as one file to run in Supabase SQL Editor)
+═══════════════════════════════════════════════════
+
+Output one complete SQL file in this exact order:
+
+-- STEP 1: Drop ALL existing RLS policies on profiles
+-- STEP 2: Recreate clean JWT-based profiles policies
+-- STEP 3: Add block_id, room_id, bed_number, status 
+           to profiles (IF NOT EXISTS)
+-- STEP 4: Add block_id to feature tables (IF NOT EXISTS)
+-- STEP 5: Drop + recreate restrictive policies on 
+           blocks, rooms, room_assignments, sla_config
+-- STEP 6: Add admin SELECT policies on complaints + outpasses
+-- STEP 7: Insert default SLA config rows (ON CONFLICT DO NOTHING)
+
+INSERT INTO sla_config (category, hours) VALUES
+  ('water', 4), ('electricity', 4), ('food', 2),
+  ('cleaning', 8), ('maintenance', 24), ('security', 1),
+  ('laundry', 12), ('other', 48)
+ON CONFLICT (category) DO NOTHING;
+
+═══════════════════════════════════════════════════
+SECTION 7 — FILES TO CREATE / MODIFY (in order)
+═══════════════════════════════════════════════════
+
+OUTPUT IN THIS EXACT ORDER:
+
+1.  migration.sql                     ← complete SQL (Section 6)
+2.  lib/sla.ts                        ← getSLAStatus() helper
+3.  lib/notifications.ts              ← createNotification() helpers
+4.  lib/supabase-data.ts              ← only changed/new functions
+5.  components/notifications/
+      NotificationBell.tsx            ← shared bell + dropdown
+6.  components/outpass/
+      OutpassQR.tsx                   ← QR code card + download
+7.  app/(admin)/layout.tsx            ← add role guard
+8.  app/(warden)/layout.tsx           ← pending approval gate + bell
+9.  app/(warden)/warden/complaints/
+      page.tsx                        ← add SLA column
+10. app/(warden)/warden/rooms/
+      page.tsx                        ← room grid view (new page)
+11. app/(warden)/warden/outpass/
+      page.tsx                        ← add verify tool at top
+12. app/(student)/layout.tsx          ← add notification bell
+13. app/(student)/dashboard/
+      page.tsx                        ← add My Room card + banner
+14. app/(student)/dashboard/outpass/
+      page.tsx                        ← show QR for approved outpasses
+15. app/(student)/dashboard/
+      announcements/page.tsx          ← filtered + priority badges
+16. app/api/notify/route.ts           ← server-side notify endpoint
+
+═══════════════════════════════════════════════════
+SECTION 8 — HARD CONSTRAINTS
+═══════════════════════════════════════════════════
+
+- TypeScript strict mode. No 'any' types anywhere.
+- Do NOT install any new UI library except react-qr-code.
+- Use only existing Shadcn/UI components:
+  Badge, Card, Sheet, Dialog, Button, Input, Popover, Alert.
+- All DB queries stay in lib/supabase-data.ts.
+- Notification helpers stay in lib/notifications.ts.
+- SLA helpers stay in lib/sla.ts.
+- All audit logging stays in lib/audit.ts.
+- All existing routes must keep working:
+  /, /register, /dashboard/*, /warden/*, /admin/*
+- Mobile responsive for every changed component.
+- Add Shadcn Skeleton loaders for every async data fetch.
+- NEVER use EXISTS(SELECT FROM profiles) in any RLS policy.
+  Always use (auth.jwt() -> 'user_metadata' ->> 'role').
+
+
+═══════════════════════════════════════════════════
+SECTION 9 — Add Features
+═══════════════════════════════════════════════════
+- AI chatbot for hostel queries
+- Face recognition gate entry
+- Payment/fee management
+- Analytics dashboard
+- Mobile app version
+- Cloud deployment on Amazon Web Services / Vercel
+
